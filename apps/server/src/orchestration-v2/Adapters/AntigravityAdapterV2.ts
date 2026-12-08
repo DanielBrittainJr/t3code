@@ -172,9 +172,20 @@ export function makeAntigravityAcpAdapterFlavor(
       const spawnedAt = yield* Clock.currentTimeMillis;
       let profileMcpChecked = profileDirectory === undefined;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const stopRuntime = Scope.close(scope, Exit.void).pipe(
+        Effect.andThen(
+          input.onTermination?.(
+            new EffectAcpErrors.AcpTransportError({
+              detail: "The Antigravity ACP runtime was stopped.",
+              cause: undefined,
+            }),
+          ) ?? Effect.void,
+        ),
+        Effect.ignore,
+      );
       const runtime = yield* options
         .withProcess(
-          Scope.close(scope, Exit.void),
+          stopRuntime,
           options.makeRuntime({
             ...input,
             clientFileReads: true,

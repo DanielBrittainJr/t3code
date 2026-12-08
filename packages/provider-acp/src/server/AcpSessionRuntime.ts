@@ -89,7 +89,9 @@ const defaultSessionLoadTimeout = Duration.seconds(90);
 // A live child that never answers the handshake would otherwise hold the start open forever.
 const startupRequestTimeout = Duration.seconds(90);
 const defaultSessionLoadReplayIdleGap = Duration.seconds(2);
-const defaultCancelTimeout = Duration.seconds(15);
+// Shorter than ACP_STOP_CONFIRM_TIMEOUT_MS (10s) and PROVIDER_INTERRUPT_TIMEOUT_MS (15s) so a hung
+// agent is retired cleanly before the caller timeout interrupts cancel mid-wait.
+const defaultCancelTimeout = Duration.seconds(8);
 const maxStartupMetadataUpdates = 32;
 // Antigravity can emit an accepted 16 KiB Google authorization URL on stderr.
 const maxStderrChunkLength = 32_768;
@@ -2625,8 +2627,12 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const retireRuntime = Effect.fn("AcpSessionRuntime.retireRuntime")(function* (
     error: EffectAcpErrors.AcpError,
   ) {
-    yield* recordTermination(error);
-    yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        yield* recordTermination(error);
+        yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+      }),
+    );
   });
 
   const joinPrompt = (

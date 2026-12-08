@@ -4661,3 +4661,282 @@ describe("AntigravityAdapterV2 command exits", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 });
+
+describe("AntigravityAdapterV2 runtime recovery", () => {
+  it.effect("restarts the runtime on the next turn after withProcess stops an idle process", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      let runtimeCount = 0;
+      let stopOwned: Effect.Effect<void> | undefined;
+      const instanceId = ProviderInstanceId.make("antigravity-withprocess-stop-test");
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) => {
+          runtimeCount += 1;
+          return makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(Effect.provideService(SecureRandom.SecureRandom, crypto));
+        },
+        withProcess: (stop, task) => {
+          stopOwned = stop;
+          return task;
+        },
+        defaultModel: Effect.undefined,
+      });
+      const threadId = ThreadId.make("thread-antigravity-withprocess-stop");
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-withprocess-stop"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const send = (ordinal: number) =>
+        Effect.gen(function* () {
+          yield* session.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              modelSelection,
+              now: yield* DateTime.now,
+              ordinal,
+            }),
+          );
+          const terminal = yield* Stream.fromQueue(events).pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          );
+          return Option.map(terminal, (event) => event.status);
+        });
+
+      assert.deepEqual(yield* send(1), Option.some("completed"));
+      assert.equal(runtimeCount, 1);
+      assert.isDefined(stopOwned);
+
+      // Simulates AntigravityAuth.stopOwnedProcesses closing the live runtime scope.
+      yield* stopOwned!;
+
+      assert.deepEqual(yield* send(2), Option.some("completed"));
+      assert.equal(runtimeCount, 2);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
+  it.effect("recovers cleanly when cancel retires a hung wait-for-prompt runtime", () =>
+    Effect.gen(function* () {
+      let runtimeCount = 0;
+      const promptStarted = yield* Deferred.make<void>();
+      const promptKilled = yield* Deferred.make<void, EffectAcpErrors.AcpError>();
+      const instanceId = ProviderInstanceId.make("antigravity-cancel-retire-test");
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) => {
+          runtimeCount += 1;
+          const ordinal = runtimeCount;
+          const sessionId = input.resumeSessionId ?? "agy-session-cancel-retire";
+          const startResult = {
+            sessionId,
+            initializeResult: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+              agentInfo: { name: "antigravity", version: "1.5.22" },
+            },
+            sessionSetupResult: {
+              sessionId,
+              configOptions: [
+                {
+                  id: "model",
+                  name: "Model",
+                  type: "select" as const,
+                  currentValue: "gemini-test-low",
+                  options: [{ value: "gemini-test-low", name: "Gemini Test" }],
+                },
+              ],
+            },
+            modelConfigId: "model",
+          } satisfies AcpSessionRuntime.AcpSessionRuntimeStartResult;
+          const cancelError = new EffectAcpErrors.AcpTransportError({
+            operation: "call-rpc",
+            method: "session/cancel",
+            detail: "The ACP agent did not finish cancellation. Its process was stopped.",
+            cause: undefined,
+          });
+          return Effect.succeed({
+            handleRequestPermission: () => Effect.void,
+            handleElicitation: () => Effect.void,
+            handleMcpConnect: () => Effect.void,
+            handleMcpMessage: () => Effect.void,
+            handleMcpDisconnect: () => Effect.void,
+            handleMcpNotification: () => Effect.void,
+            handleReadTextFile: () => Effect.void,
+            handleWriteTextFile: () => Effect.void,
+            handleCreateTerminal: () => Effect.void,
+            handleTerminalOutput: () => Effect.void,
+            handleTerminalWaitForExit: () => Effect.void,
+            handleTerminalKill: () => Effect.void,
+            handleTerminalRelease: () => Effect.void,
+            handleSessionUpdate: () => Effect.void,
+            handleElicitationComplete: () => Effect.void,
+            handleUnknownExtRequest: () => Effect.void,
+            handleUnknownExtNotification: () => Effect.void,
+            handleExtRequest: () => Effect.void,
+            handleExtNotification: () => Effect.void,
+            initialize: () => Effect.succeed(startResult.initializeResult),
+            start: () => Effect.succeed(startResult),
+            getEvents: () => Stream.empty,
+            drainEvents: Effect.void,
+            getModeState: Effect.undefined,
+            getConfigOptions: Effect.succeed(startResult.sessionSetupResult.configOptions),
+            configOptionChanges: Stream.empty,
+            loadSession: () => Effect.succeed(startResult),
+            resumeSession: () => Effect.succeed(startResult),
+            forkSession: () => Effect.succeed(startResult),
+            listSessions: () => Effect.succeed({ sessions: [] }),
+            closeSession: () => Effect.succeed({}),
+            deleteSession: () => Effect.succeed({}),
+            listProviders: Effect.succeed({ providers: [] }),
+            setProvider: () => Effect.succeed({}),
+            disableProvider: () => Effect.succeed({}),
+            logout: Effect.succeed({}),
+            prompt: (_payload, promptOptions) =>
+              Effect.gen(function* () {
+                if (promptOptions?.dispatched) {
+                  yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                }
+                if (ordinal === 1) {
+                  yield* Deferred.succeed(promptStarted, undefined);
+                  yield* Deferred.await(promptKilled);
+                }
+                return { stopReason: "end_turn" as const };
+              }),
+            cancel: Effect.gen(function* () {
+              yield* input.onTermination?.(cancelError) ?? Effect.void;
+              yield* Deferred.fail(promptKilled, cancelError);
+              return yield* cancelError;
+            }),
+            setMode: () => Effect.succeed({}),
+            setSessionModel: () => Effect.succeed({}),
+            setConfigOption: () =>
+              Effect.succeed({ configOptions: startResult.sessionSetupResult.configOptions }),
+            setModel: () => Effect.void,
+            request: () => Effect.succeed({}),
+            notify: () => Effect.void,
+          } satisfies AcpSessionRuntime.AcpSessionRuntime["Service"]);
+        },
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      const threadId = ThreadId.make("thread-antigravity-cancel-retire");
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-cancel-retire"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+
+      yield* session.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          modelSelection,
+          now: yield* DateTime.now,
+          ordinal: 1,
+        }),
+      );
+      yield* Deferred.await(promptStarted);
+      const startedTurn = Option.getOrThrow(
+        yield* Stream.fromQueue(events).pipe(
+          Stream.filter((event) => event.type === "provider_turn.updated"),
+          Stream.runHead,
+        ),
+      );
+      if (startedTurn.type !== "provider_turn.updated") {
+        return assert.fail("Expected provider_turn.updated event");
+      }
+
+      yield* session.interruptTurn({
+        providerThread,
+        providerTurnId: startedTurn.providerTurn.id,
+        requestRuntimeRestart: true,
+      });
+
+      const firstTerminal = yield* Stream.fromQueue(events).pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+      );
+      assert.equal(
+        Option.isSome(firstTerminal) ? firstTerminal.value.status : undefined,
+        "interrupted",
+      );
+
+      yield* session.startTurn(
+        makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          modelSelection,
+          now: yield* DateTime.now,
+          ordinal: 2,
+        }),
+      );
+      const secondTerminal = yield* Stream.fromQueue(events).pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+      );
+      assert.equal(
+        Option.isSome(secondTerminal) ? secondTerminal.value.status : undefined,
+        "completed",
+      );
+      assert.equal(runtimeCount, 2);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+});

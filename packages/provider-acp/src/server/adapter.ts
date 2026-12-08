@@ -11433,18 +11433,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
-                  // A resumed prompt stands in for an outcome failure, which always restarts.
-                  if (
-                    !interrupted &&
-                    (context.outcomeResumed ||
-                      flavor.restartRuntimeAfterPromptError?.(failure) === true)
-                  ) {
-                    yield* requireRuntimeRestart;
-                  }
                   // An agent that answered with an error may still finish tools it started,
                   // never pending ones; any other failure means its process or pipe is gone.
                   const agentAnswered =
                     Result.isSuccess(error) && error.success._tag === "AcpRequestError";
+                  const transportLost =
+                    Result.isSuccess(error) &&
+                    (error.success._tag === "AcpTransportError" ||
+                      error.success._tag === "AcpProcessExitedError" ||
+                      error.success._tag === "AcpInputStreamEndedError");
+                  // A resumed prompt stands in for an outcome failure, which always restarts.
+                  // A closed or lost transport also requires a fresh runtime on the next turn.
+                  if (
+                    transportLost ||
+                    (!interrupted &&
+                      (context.outcomeResumed ||
+                        flavor.restartRuntimeAfterPromptError?.(failure) === true))
+                  ) {
+                    yield* requireRuntimeRestart;
+                  }
                   if (!interrupted) {
                     yield* terminalizeOpenForegroundTools(context, "failed", {
                       unstartedOnly: agentAnswered,
@@ -11499,17 +11506,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
+            const markRestartOnTransportLoss = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+              effect.pipe(
+                Effect.tapError((cause) => {
+                  const tag =
+                    typeof cause === "object" && cause !== null && "_tag" in cause
+                      ? (cause as { readonly _tag?: unknown })._tag
+                      : undefined;
+                  return tag === "AcpTransportError" ||
+                    tag === "AcpProcessExitedError" ||
+                    tag === "AcpInputStreamEndedError"
+                    ? requireRuntimeRestart
+                    : Effect.void;
+                }),
+              );
             if (needsSessionActivation) {
-              const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
+              const activated = yield* markRestartOnTransportLoss(
+                activateSession(requestedSessionId, turnInput.threadId),
+              );
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
               yield* setActiveSessionSetup(activated);
               // An activation reply can lack a usable model list. After a failed configure, the
               // next send activates again instead of reusing that list.
-              yield* configureSession(
-                activated,
-                turnInput.modelSelection,
-                turnInput.runtimePolicy,
+              yield* markRestartOnTransportLoss(
+                configureSession(activated, turnInput.modelSelection, turnInput.runtimePolicy),
               ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
               yield* Ref.set(activeSelection, turnInput.modelSelection);
               yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
@@ -11529,10 +11550,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     detail: `ACP session ${requestedSessionId} has no active setup metadata`,
                   });
                 }
-                yield* configureSession(
-                  currentSessionSetup,
-                  turnInput.modelSelection,
-                  turnInput.runtimePolicy,
+                yield* markRestartOnTransportLoss(
+                  configureSession(
+                    currentSessionSetup,
+                    turnInput.modelSelection,
+                    turnInput.runtimePolicy,
+                  ),
                 );
                 yield* Ref.set(activeSelection, turnInput.modelSelection);
                 yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
@@ -12987,7 +13010,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       } else {
                         // Settled soft interrupts have no prompt to cancel; cancel could kill background subagents.
                         if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) {
-                          yield* runtime.cancel;
+                          yield* runtime.cancel.pipe(
+                            Effect.catchIf(
+                              (error) =>
+                                error._tag === "AcpTransportError" ||
+                                error._tag === "AcpProcessExitedError" ||
+                                error._tag === "AcpInputStreamEndedError",
+                              () => requireRuntimeRestart,
+                            ),
+                          );
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* requireRuntimeRestart;
